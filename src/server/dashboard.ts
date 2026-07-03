@@ -1,9 +1,10 @@
 import { createReadStream } from "node:fs";
-import { readdir, readFile, stat } from "node:fs/promises";
+import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ZipArchive, type ArchiverError } from "archiver";
 import express from "express";
 import cron from "node-cron";
+import { regenerateCaption } from "../ai/regenerateCaption.js";
 import { runEngine } from "../engine.js";
 import {
   getScheduleReadiness,
@@ -27,6 +28,8 @@ interface DashboardTopic {
   svgs: string[];
   contentUrl: string;
   captionUrl: string;
+  captionApiUrl: string;
+  caption: string;
   downloadUrl: string;
   editorUrl: string;
   scheduleUrl: string;
@@ -62,6 +65,7 @@ interface RunState {
 
 const runState: RunState = { running: false, events: [] };
 const schedulingPosts = new Set<string>();
+const regeneratingCaptions = new Set<string>();
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -95,6 +99,7 @@ const topicFromGenerated = async (item: GeneratedTopic, fallbackDate: string): P
     readScheduleStatus(item.outputDir),
     getScheduleReadiness(item.outputDir)
   ]);
+  const caption = (await readFile(path.join(item.outputDir, "caption.txt"), "utf8").catch(() => "")).trimEnd();
 
   return {
     title: item.topic.topic,
@@ -103,6 +108,8 @@ const topicFromGenerated = async (item: GeneratedTopic, fallbackDate: string): P
     svgs:   (item.svgs ?? []).map((s) => `/output/${toUrlPath(path.relative(config.OUTPUT_DIR, s))}`),
     contentUrl:  `/output/${outputParts.map(encodeURIComponent).join("/")}/content.json`,
     captionUrl:  `/output/${outputParts.map(encodeURIComponent).join("/")}/caption.txt`,
+    captionApiUrl: `/api/caption/${outputParts.map(encodeURIComponent).join("/")}`,
+    caption,
     downloadUrl: `/download/${downloadParts.map(encodeURIComponent).join("/")}`,
     editorUrl:   `/editor/${outputParts.map(encodeURIComponent).join("/")}`,
     scheduleUrl: `/api/schedule/${outputParts.map(encodeURIComponent).join("/")}`,
@@ -213,6 +220,12 @@ function applyElementTextToContent(content: CarouselContent, slideIndex: number,
     slide.bullets = bulletEls.map((e) => e.text ?? "");
   }
 }
+
+const formatCaption = (content: Pick<CarouselContent, "caption" | "cta" | "hashtags">) =>
+  [content.caption?.trim(), content.cta?.trim(), content.hashtags?.join(" ").trim()]
+    .filter(Boolean)
+    .join("\n\n")
+    .concat("\n");
 
 // ── Dashboard HTML ────────────────────────────────────────────────────────────
 
@@ -511,6 +524,49 @@ function renderDashboard() {
       width: 6px; height: 6px; border-radius: 50%;
       background: currentColor; flex-shrink: 0;
     }
+
+    /* ── CAPTION EDITOR ────────────────────────────────────────────────── */
+
+    .caption-editor {
+      display: grid; gap: 8px;
+      margin: 14px 0 16px;
+      padding: 14px;
+      border: 1px solid var(--border-accent);
+      border-radius: var(--radius-sm);
+      background: rgba(255,255,255,0.025);
+    }
+
+    .caption-editor-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    }
+
+    .caption-editor-label {
+      font-size: 12px; font-weight: 800; color: var(--muted);
+      text-transform: uppercase; letter-spacing: 0.06em;
+    }
+
+    .caption-editor-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+    .caption-editor textarea {
+      display: block; width: 100%; min-height: 170px; max-height: 360px;
+      resize: vertical; padding: 12px;
+      border: 1px solid var(--border-accent);
+      border-radius: var(--radius-sm);
+      background: var(--surface2); color: var(--ink);
+      font: inherit; line-height: 1.55;
+    }
+
+    .caption-editor textarea:focus {
+      outline: none; border-color: var(--green);
+      box-shadow: 0 0 0 2px var(--green-dim);
+    }
+
+    .caption-editor-meta {
+      display: flex; justify-content: space-between; gap: 12px;
+      min-height: 18px; color: var(--subtle); font-size: 12px;
+    }
+
+    .caption-editor-meta .error { color: var(--red); }
 
     /* ── SLIDE GRID ────────────────────────────────────────────────────── */
 
@@ -987,6 +1043,21 @@ function renderDashboard() {
                       </a>
                     </div>
                   </div>
+                  <div class="caption-editor" data-caption-editor data-api-url="\${esc(topic.captionApiUrl)}">
+                    <div class="caption-editor-head">
+                      <span class="caption-editor-label">Caption</span>
+                      <div class="caption-editor-actions">
+                        <button class="btn btn-ghost caption-copy-btn" type="button">Copy</button>
+                        <button class="btn btn-ghost caption-regenerate-btn" type="button" \${topic.schedule?.status === "scheduled" ? "disabled" : ""}>Regenerate with AI</button>
+                        <button class="btn btn-primary caption-save-btn" type="button" \${topic.schedule?.status === "scheduled" ? "disabled" : ""}>Save caption</button>
+                      </div>
+                    </div>
+                    <textarea class="caption-textarea" maxlength="2200" aria-label="Instagram caption" \${topic.schedule?.status === "scheduled" ? "readonly" : ""}>\${esc(topic.caption)}</textarea>
+                    <div class="caption-editor-meta">
+                      <span class="caption-message">\${topic.schedule?.status === "scheduled" ? "Locked because this post is already scheduled in Buffer." : ""}</span>
+                      <span class="caption-count">\${topic.caption.length} / 2200</span>
+                    </div>
+                  </div>
                   <div class="schedule-line">\${scheduleBadge(topic.schedule)}</div>
                   \${scoreBadges(topic.scores)}
                   <div class="slide-grid">
@@ -1107,6 +1178,63 @@ function renderDashboard() {
       btn.innerHTML = orig;
     }
   }
+
+  // ── Caption editing ─────────────────────────────────────────────────────────
+
+  $("#runsContainer").addEventListener("input", (event) => {
+    const textarea = event.target.closest(".caption-textarea");
+    if (!textarea) return;
+    const editor = textarea.closest("[data-caption-editor]");
+    editor.querySelector(".caption-count").textContent = \`\${textarea.value.length} / 2200\`;
+    editor.querySelector(".caption-message").textContent = "";
+    textarea.dataset.dirty = "true";
+  });
+
+  $("#runsContainer").addEventListener("click", async (event) => {
+    const button = event.target.closest(".caption-copy-btn, .caption-save-btn, .caption-regenerate-btn");
+    if (!button) return;
+
+    const editor = button.closest("[data-caption-editor]");
+    const textarea = editor.querySelector(".caption-textarea");
+    const message = editor.querySelector(".caption-message");
+    const buttons = [...editor.querySelectorAll("button")];
+
+    if (button.classList.contains("caption-copy-btn")) {
+      await copyText(textarea.value);
+      return;
+    }
+
+    const regenerate = button.classList.contains("caption-regenerate-btn");
+    const originalText = button.textContent;
+    buttons.forEach((item) => { item.disabled = true; });
+    button.textContent = regenerate ? "Regenerating..." : "Saving...";
+    message.className = "caption-message";
+    message.textContent = "";
+
+    try {
+      const response = await fetch(editor.dataset.apiUrl + (regenerate ? "/regenerate" : ""), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: regenerate ? undefined : JSON.stringify({ caption: textarea.value })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) throw new Error(data.error || "Caption update failed.");
+
+      textarea.value = data.caption;
+      textarea.dataset.dirty = "false";
+      editor.querySelector(".caption-count").textContent = \`\${data.caption.length} / 2200\`;
+      captionCache[data.captionUrl] = data.caption;
+      message.textContent = regenerate ? "AI caption generated and saved." : "Caption saved.";
+      lastRunsKey = "";
+      await refresh();
+    } catch (error) {
+      message.className = "caption-message error";
+      message.textContent = error.message || "Caption update failed.";
+    } finally {
+      buttons.forEach((item) => { item.disabled = false; });
+      button.textContent = originalText;
+    }
+  });
 
   // ── Polling ────────────────────────────────────────────────────────────────
 
@@ -1997,6 +2125,95 @@ export function startDashboard(options: DashboardOptions = {}) {
 
   app.post("/api/schedule/:date/:folder", scheduleOutput);
   app.post("/api/schedule/:date/:runId/:folder", scheduleOutput);
+
+  const saveCaption = async (req: express.Request, res: express.Response) => {
+    const { target, outputParts } = resolveEditorTarget(req);
+    if (!target) { res.status(400).json({ ok: false, error: "Invalid output path." }); return; }
+
+    const caption = typeof req.body?.caption === "string" ? req.body.caption.trim() : "";
+    if (!caption) { res.status(400).json({ ok: false, error: "Caption cannot be empty." }); return; }
+    if (caption.length > 2200) {
+      res.status(400).json({ ok: false, error: "Instagram captions cannot exceed 2,200 characters." });
+      return;
+    }
+
+    try {
+      const existing = await readScheduleStatus(target);
+      if (existing?.status === "scheduled") {
+        res.status(409).json({ ok: false, error: "This post is already scheduled in Buffer, so its caption can no longer be changed here." });
+        return;
+      }
+
+      const contentPath = path.join(target, "content.json");
+      const content = JSON.parse(await readFile(contentPath, "utf8")) as CarouselContent;
+      // Manual edits are freeform, so store the exact textarea value as the publishable caption.
+      content.caption = caption;
+      content.cta = "";
+      content.hashtags = [];
+      const savedCaption = `${caption}\n`;
+      await Promise.all([
+        writeJson(contentPath, content),
+        writeFile(path.join(target, "caption.txt"), savedCaption, "utf8")
+      ]);
+
+      res.json({
+        ok: true,
+        caption,
+        captionUrl: `/output/${outputParts.map(encodeURIComponent).join("/")}/caption.txt`
+      });
+    } catch (error) {
+      logger.error("Caption save failed", { outputDir: target, error: String(error) });
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : "Caption save failed." });
+    }
+  };
+
+  const regeneratePostCaption = async (req: express.Request, res: express.Response) => {
+    const { target, outputParts } = resolveEditorTarget(req);
+    if (!target) { res.status(400).json({ ok: false, error: "Invalid output path." }); return; }
+    if (regeneratingCaptions.has(target)) {
+      res.status(409).json({ ok: false, error: "This caption is already being regenerated." });
+      return;
+    }
+
+    try {
+      const existing = await readScheduleStatus(target);
+      if (existing?.status === "scheduled") {
+        res.status(409).json({ ok: false, error: "This post is already scheduled in Buffer, so its caption can no longer be changed here." });
+        return;
+      }
+
+      regeneratingCaptions.add(target);
+      const contentPath = path.join(target, "content.json");
+      const content = JSON.parse(await readFile(contentPath, "utf8")) as CarouselContent;
+      const generated = await regenerateCaption(content);
+      const updatedContent: CarouselContent = { ...content, ...generated };
+      const caption = formatCaption(updatedContent).trimEnd();
+      if (caption.length > 2200) {
+        throw new Error("The generated caption exceeded Instagram's 2,200-character limit. Try regenerating it again.");
+      }
+
+      await Promise.all([
+        writeJson(contentPath, updatedContent),
+        writeFile(path.join(target, "caption.txt"), `${caption}\n`, "utf8")
+      ]);
+
+      res.json({
+        ok: true,
+        caption,
+        captionUrl: `/output/${outputParts.map(encodeURIComponent).join("/")}/caption.txt`
+      });
+    } catch (error) {
+      logger.error("Caption regeneration failed", { outputDir: target, error: String(error) });
+      res.status(500).json({ ok: false, error: error instanceof Error ? error.message : "Caption regeneration failed." });
+    } finally {
+      regeneratingCaptions.delete(target);
+    }
+  };
+
+  app.post("/api/caption/:date/:folder/regenerate", regeneratePostCaption);
+  app.post("/api/caption/:date/:runId/:folder/regenerate", regeneratePostCaption);
+  app.post("/api/caption/:date/:folder", saveCaption);
+  app.post("/api/caption/:date/:runId/:folder", saveCaption);
 
   const downloadOutput = async (req: express.Request, res: express.Response) => {
     const date   = String(req.params.date ?? "");

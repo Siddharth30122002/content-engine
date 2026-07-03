@@ -212,12 +212,14 @@ All design parameters are stored in `content.json` under `visual.rendererDesign`
 - **Topic angle** — the specific content angle shown under the topic title
 - **Slide grid** — all 7 slides in a compact thumbnail grid per topic
 - **Lightbox** — click any slide to view full-size (press Escape to close)
-- **Copy Caption** — fetches `caption.txt` and copies to clipboard with one click
+- **Caption editor** — displays `caption.txt` on each post, with copy, manual edit/save, and AI regeneration controls
 - **Download ZIP** — all 7 PNGs + `content.json` + `caption.txt` in one archive
 - **Content JSON** — open raw content in new tab
 - **Schedule carousel** — choose an India-time date, upload slides to Cloudinary in order, and schedule them on the configured Instagram channel through Buffer
 - **Auto-refresh** — polls every 2.5 seconds while running
 - **Date grouping** — runs grouped by IST date, newest first, collapsible sections
+
+Captions are editable until the post is successfully scheduled in Buffer. Manual saves update both `caption.txt` and `content.json`; AI regeneration rewrites the caption, CTA, and hashtags from the existing slide content.
 
 ---
 
