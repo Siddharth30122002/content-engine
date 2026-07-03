@@ -5,6 +5,12 @@ import { ZipArchive, type ArchiverError } from "archiver";
 import express from "express";
 import cron from "node-cron";
 import { runEngine } from "../engine.js";
+import {
+  getScheduleReadiness,
+  readScheduleStatus,
+  scheduleCarouselPost,
+  type ScheduleStatus
+} from "../publishing/scheduler.js";
 import type { ElementBox, EditorState } from "../renderer/editableElements.js";
 import { rerenderSlide, updateEditorStateSlide } from "../renderer/reRenderSlide.js";
 import type { CarouselContent, EngineEvent, EngineRunResult, GeneratedTopic, RankedTopic } from "../types/index.js";
@@ -23,6 +29,9 @@ interface DashboardTopic {
   captionUrl: string;
   downloadUrl: string;
   editorUrl: string;
+  scheduleUrl: string;
+  canSchedule: boolean;
+  schedule?: ScheduleStatus;
   scores?: Pick<RankedTopic, "score" | "virality" | "educationalValue" | "indianRelevance" | "saveSharePotential" | "angle" | "rationale">;
 }
 
@@ -52,6 +61,7 @@ interface RunState {
 // ── State ────────────────────────────────────────────────────────────────────
 
 const runState: RunState = { running: false, events: [] };
+const schedulingPosts = new Set<string>();
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -81,6 +91,10 @@ const topicFromGenerated = async (item: GeneratedTopic, fallbackDate: string): P
   const slides = await Promise.all(
     item.slides.map((s) => cacheBustedUrl(s, `/output/${toUrlPath(path.relative(config.OUTPUT_DIR, s))}`))
   );
+  const [schedule, readiness] = await Promise.all([
+    readScheduleStatus(item.outputDir),
+    getScheduleReadiness(item.outputDir)
+  ]);
 
   return {
     title: item.topic.topic,
@@ -91,6 +105,9 @@ const topicFromGenerated = async (item: GeneratedTopic, fallbackDate: string): P
     captionUrl:  `/output/${outputParts.map(encodeURIComponent).join("/")}/caption.txt`,
     downloadUrl: `/download/${downloadParts.map(encodeURIComponent).join("/")}`,
     editorUrl:   `/editor/${outputParts.map(encodeURIComponent).join("/")}`,
+    scheduleUrl: `/api/schedule/${outputParts.map(encodeURIComponent).join("/")}`,
+    canSchedule: readiness.ready && schedule?.status !== "scheduled",
+    schedule,
     scores: {
       score:             item.topic.score,
       virality:          item.topic.virality,
@@ -455,6 +472,22 @@ function renderDashboard() {
 
     .topic-actions { display: flex; gap: 8px; flex-shrink: 0; }
 
+    .schedule-line {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      margin-bottom: 14px;
+    }
+
+    .schedule-badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 5px 10px; border-radius: 99px;
+      font-size: 12px; font-weight: 800;
+      border: 1px solid var(--border-accent);
+    }
+
+    .schedule-badge.scheduled { background: var(--green-dim); color: var(--green); border-color: rgba(34,197,94,0.28); }
+    .schedule-badge.error { background: var(--red-dim); color: var(--red); border-color: rgba(239,68,68,0.28); }
+    .schedule-badge.ready { background: var(--blue-dim); color: var(--blue); border-color: rgba(59,130,246,0.28); }
+
     /* ── SCORE BADGES ──────────────────────────────────────────────────── */
 
     .scores {
@@ -559,6 +592,51 @@ function renderDashboard() {
       cursor: pointer; line-height: 1;
     }
 
+    /* ── SCHEDULE MODAL ───────────────────────────────────────────────── */
+
+    .modal {
+      display: none; position: fixed; inset: 0; z-index: 9998;
+      background: rgba(0,0,0,0.72);
+      align-items: center; justify-content: center;
+      padding: 20px;
+    }
+
+    .modal.open { display: flex; }
+
+    .modal-card {
+      width: min(440px, 100%);
+      background: var(--surface);
+      border: 1px solid var(--border-accent);
+      border-radius: var(--radius);
+      box-shadow: 0 30px 80px rgba(0,0,0,0.48);
+      overflow: hidden;
+    }
+
+    .modal-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 16px 18px; border-bottom: 1px solid var(--border);
+    }
+
+    .modal-title { font-size: 15px; font-weight: 850; }
+    .modal-body { padding: 18px; display: grid; gap: 14px; }
+    .modal-topic { color: var(--muted); font-size: 13px; line-height: 1.45; }
+    .modal-field { display: grid; gap: 6px; }
+    .modal-field label { font-size: 12px; font-weight: 800; color: var(--subtle); text-transform: uppercase; letter-spacing: 0.06em; }
+    .modal-field input {
+      width: 100%; padding: 10px 11px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--border-accent);
+      background: var(--surface2); color: var(--ink);
+      font: inherit;
+    }
+    .modal-help { color: var(--subtle); font-size: 12px; }
+    .modal-error { display: none; color: var(--red); font-size: 13px; font-weight: 700; }
+    .modal-error.show { display: block; }
+    .modal-actions {
+      display: flex; justify-content: flex-end; gap: 8px;
+      padding: 14px 18px; border-top: 1px solid var(--border);
+    }
+
     /* ── EMPTY STATE ───────────────────────────────────────────────────── */
 
     .empty {
@@ -596,7 +674,7 @@ function renderDashboard() {
       main { padding: 16px; }
       .output-path { display: none; }
       .topic-top { flex-direction: column; }
-      .topic-actions { width: 100%; }
+      .topic-actions { width: 100%; flex-wrap: wrap; }
       .slide-grid { grid-template-columns: repeat(3, 1fr); }
     }
   </style>
@@ -665,6 +743,31 @@ function renderDashboard() {
 <div id="lightbox" class="lightbox" role="dialog">
   <button class="lightbox-close" id="lightboxClose">✕</button>
   <img id="lightboxImg" class="lightbox-img" src="" alt="Slide preview" />
+</div>
+
+<!-- SCHEDULE MODAL -->
+<div id="scheduleModal" class="modal" role="dialog" aria-modal="true">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div class="modal-title">Schedule Instagram carousel</div>
+      <button class="btn-icon" id="scheduleClose" type="button" aria-label="Close">✕</button>
+    </div>
+    <form id="scheduleForm">
+      <div class="modal-body">
+        <div id="scheduleTopic" class="modal-topic"></div>
+        <div class="modal-field">
+          <label for="scheduleTime">India time</label>
+          <input id="scheduleTime" name="scheduleTime" type="datetime-local" required />
+          <div class="modal-help">Slides upload to Cloudinary in order, then Buffer schedules the carousel with the same order.</div>
+        </div>
+        <div id="scheduleError" class="modal-error"></div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-ghost" id="scheduleCancel" type="button">Cancel</button>
+        <button class="btn btn-primary" id="scheduleSubmit" type="submit">Schedule</button>
+      </div>
+    </form>
+  </div>
 </div>
 
 <!-- TOAST -->
@@ -790,10 +893,26 @@ function renderDashboard() {
     \`;
   }
 
+  function formatIndiaSchedule(value) {
+    if (!value) return "";
+    const [datePart, timePart] = String(value).split("T");
+    if (!datePart || !timePart) return value;
+    return \`\${datePart} \${timePart} IST\`;
+  }
+
+  function scheduleBadge(schedule) {
+    if (!schedule) return '<span class="schedule-badge ready">Ready to schedule</span>';
+    if (schedule.status === "scheduled") {
+      return \`<span class="schedule-badge scheduled">Scheduled · \${esc(formatIndiaSchedule(schedule.scheduledAtIndia))}</span>\`;
+    }
+    return \`<span class="schedule-badge error">Schedule failed\${schedule.error ? " · " + esc(schedule.error) : ""}</span>\`;
+  }
+
   // ── Runs rendering ─────────────────────────────────────────────────────────
 
   let lastRunsKey = "";
   const captionCache = {};
+  let activeSchedule = null;
 
   function renderRuns(dates) {
     const key = JSON.stringify(dates);
@@ -844,6 +963,12 @@ function renderDashboard() {
                       \${topic.scores?.angle ? \`<div class="topic-angle">\${esc(topic.scores.angle)}</div>\` : ""}
                     </div>
                     <div class="topic-actions">
+                      \${topic.canSchedule ? \`
+                        <button class="btn btn-primary schedule-btn" type="button" data-url="\${esc(topic.scheduleUrl)}" data-title="\${esc(topic.title)}">
+                          <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/><path d="M12 14v4M10 16h4"/></svg>
+                          Schedule
+                        </button>
+                      \` : ""}
                       <a class="btn btn-ghost" href="\${topic.editorUrl}">
                         <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
                         Edit
@@ -862,6 +987,7 @@ function renderDashboard() {
                       </a>
                     </div>
                   </div>
+                  <div class="schedule-line">\${scheduleBadge(topic.schedule)}</div>
                   \${scoreBadges(topic.scores)}
                   <div class="slide-grid">
                     \${topic.slides.map((slide, i) => \`
@@ -882,6 +1008,83 @@ function renderDashboard() {
       </div>
     \`).join("");
   }
+
+  // ── Scheduling ─────────────────────────────────────────────────────────────
+
+  const scheduleModal = $("#scheduleModal");
+  const scheduleForm = $("#scheduleForm");
+  const scheduleTime = $("#scheduleTime");
+  const scheduleTopic = $("#scheduleTopic");
+  const scheduleSubmit = $("#scheduleSubmit");
+  const scheduleError = $("#scheduleError");
+
+  function indiaDatetimeInputValue(offsetMinutes = 10) {
+    const indiaNow = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
+    indiaNow.setMinutes(indiaNow.getMinutes() + offsetMinutes);
+    indiaNow.setSeconds(0, 0);
+    const pad = (n) => String(n).padStart(2, "0");
+    return \`\${indiaNow.getFullYear()}-\${pad(indiaNow.getMonth() + 1)}-\${pad(indiaNow.getDate())}T\${pad(indiaNow.getHours())}:\${pad(indiaNow.getMinutes())}\`;
+  }
+
+  function closeScheduleModal() {
+    scheduleModal.classList.remove("open");
+    activeSchedule = null;
+    scheduleError.classList.remove("show");
+    scheduleError.textContent = "";
+  }
+
+  function openScheduleModal(url, title) {
+    activeSchedule = { url, title };
+    scheduleTopic.textContent = title;
+    scheduleTime.value = indiaDatetimeInputValue();
+    scheduleTime.min = indiaDatetimeInputValue(1);
+    scheduleSubmit.disabled = false;
+    scheduleSubmit.textContent = "Schedule";
+    scheduleError.classList.remove("show");
+    scheduleError.textContent = "";
+    scheduleModal.classList.add("open");
+    scheduleTime.focus();
+  }
+
+  $("#runsContainer").addEventListener("click", (event) => {
+    const btn = event.target.closest(".schedule-btn");
+    if (!btn) return;
+    openScheduleModal(btn.dataset.url, btn.dataset.title);
+  });
+
+  $("#scheduleClose").addEventListener("click", closeScheduleModal);
+  $("#scheduleCancel").addEventListener("click", closeScheduleModal);
+  scheduleModal.addEventListener("click", (event) => {
+    if (event.target === scheduleModal) closeScheduleModal();
+  });
+
+  scheduleForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    if (!activeSchedule) return;
+    scheduleSubmit.disabled = true;
+    scheduleSubmit.textContent = "Scheduling...";
+    scheduleError.classList.remove("show");
+
+    try {
+      const response = await fetch(activeSchedule.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ scheduleLocalIndia: scheduleTime.value })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) throw new Error(data.error || "Scheduling failed.");
+      closeScheduleModal();
+      lastRunsKey = "";
+      showToast("Post scheduled in Buffer.");
+      await refresh();
+    } catch (error) {
+      scheduleError.textContent = error.message || "Scheduling failed.";
+      scheduleError.classList.add("show");
+    } finally {
+      scheduleSubmit.disabled = false;
+      scheduleSubmit.textContent = "Schedule";
+    }
+  });
 
   // ── Copy caption ───────────────────────────────────────────────────────────
 
@@ -1759,6 +1962,41 @@ export function startDashboard(options: DashboardOptions = {}) {
     }
     res.status(202).json({ ok: true });
   });
+
+  const scheduleOutput = async (req: express.Request, res: express.Response) => {
+    const { target } = resolveEditorTarget(req);
+    if (!target) { res.status(400).json({ ok: false, error: "Invalid output path." }); return; }
+
+    const scheduleLocalIndia = req.body?.scheduleLocalIndia;
+    if (typeof scheduleLocalIndia !== "string") {
+      res.status(400).json({ ok: false, error: "Choose a valid schedule date and time." });
+      return;
+    }
+    if (schedulingPosts.has(target)) {
+      res.status(409).json({ ok: false, error: "This post is already being scheduled." });
+      return;
+    }
+
+    try {
+      const existing = await readScheduleStatus(target);
+      if (existing?.status === "scheduled") {
+        res.status(409).json({ ok: false, error: "This post is already scheduled." });
+        return;
+      }
+      schedulingPosts.add(target);
+      const schedule = await scheduleCarouselPost({ outputDir: target, scheduleLocalIndia });
+      res.json({ ok: true, schedule });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Scheduling failed.";
+      logger.error("Carousel scheduling failed", { outputDir: target, error: message });
+      res.status(500).json({ ok: false, error: message });
+    } finally {
+      schedulingPosts.delete(target);
+    }
+  };
+
+  app.post("/api/schedule/:date/:folder", scheduleOutput);
+  app.post("/api/schedule/:date/:runId/:folder", scheduleOutput);
 
   const downloadOutput = async (req: express.Request, res: express.Response) => {
     const date   = String(req.params.date ?? "");

@@ -58,6 +58,12 @@ Runs on the cron defined by `SCHEDULE_CRON` (default: `0 9 * * *` = 9 AM IST dai
 |---|---|---|
 | `GROQ_API_KEY` | **required** | Groq API key |
 | `GROQ_MODEL` | `llama-3.3-70b-versatile` | Groq model for ranking + content |
+| `CLOUDINARY_CLOUD_NAME` | — | Cloudinary product environment name |
+| `CLOUDINARY_API_KEY` | — | Cloudinary API key |
+| `CLOUDINARY_API_SECRET` | — | Cloudinary API secret |
+| `CLOUDINARY_FOLDER` | `finance-content-engine` | Folder used for uploaded slides |
+| `BUFFER_API_KEY` | — | Buffer personal API key with post permissions |
+| `BUFFER_INSTAGRAM_CHANNEL_ID` | — | Buffer channel ID for the Instagram account |
 | `BRAND_HANDLE` | `@yourfinancepage` | Shown on every slide |
 | `OUTPUT_DIR` | `output` | Root folder for generated PNG/JSON |
 | `SCHEDULE_CRON` | `0 9 * * *` | Cron expression for `--schedule` mode |
@@ -209,6 +215,7 @@ All design parameters are stored in `content.json` under `visual.rendererDesign`
 - **Copy Caption** — fetches `caption.txt` and copies to clipboard with one click
 - **Download ZIP** — all 7 PNGs + `content.json` + `caption.txt` in one archive
 - **Content JSON** — open raw content in new tab
+- **Schedule carousel** — choose an India-time date, upload slides to Cloudinary in order, and schedule them on the configured Instagram channel through Buffer
 - **Auto-refresh** — polls every 2.5 seconds while running
 - **Date grouping** — runs grouped by IST date, newest first, collapsible sections
 
@@ -260,3 +267,197 @@ npm start
 - Slides are rendered at exactly 1080×1350px (Instagram portrait format) at 1× device scale
 - The content explicitly avoids personalised financial advice; carousels are educational only
 - `caption.txt` ends with "Not financial advice — do your own research before investing"
+
+---
+
+## Instagram carousel scheduling
+
+The dashboard can schedule a completed carousel to Instagram through Cloudinary and Buffer. Cloudinary hosts the generated PNG files at public URLs, and Buffer uses those URLs to publish the images as one Instagram carousel.
+
+### Scheduling flow
+
+1. The content engine generates the carousel content, caption, and numbered PNG files.
+2. The dashboard checks that the post has a non-empty caption and between 2 and 10 valid PNG slides.
+3. A **Schedule** button appears only after those checks pass.
+4. Clicking **Schedule** opens a popup where the publication date and time are entered in India time (`Asia/Kolkata`, UTC+05:30).
+5. The server converts the selected India time to an ISO 8601 UTC timestamp for Buffer.
+6. The server reads the numbered PNG files from the selected post and uploads them to Cloudinary one at a time in ascending slide order.
+7. The returned Cloudinary URLs are added to Buffer's ordered `assets` array without sorting or rearranging them.
+8. Buffer receives the caption, Instagram channel ID, UTC publication time, ordered image URLs, and Instagram post metadata.
+9. After Buffer confirms creation, the app saves the Buffer post ID and returned status locally.
+10. The dashboard refreshes and displays the post as **Scheduled**.
+
+Buffer receives Instagram metadata equivalent to:
+
+```json
+{
+  "instagram": {
+    "type": "post",
+    "shouldShareToFeed": true
+  }
+}
+```
+
+Multiple ordered image assets combined with the Instagram `post` type produce an Instagram carousel.
+
+### Required generated outputs
+
+Each post must have its own output directory containing:
+
+```text
+<topic>/
+├── content.json
+├── caption.txt
+├── slide-1.png
+├── slide-2.png
+├── ...
+└── slide-N.png
+```
+
+The scheduler requires:
+
+| Output | Requirement |
+|---|---|
+| `content.json` | Valid JSON containing a `slides` array |
+| `caption.txt` | Must exist and contain non-whitespace text |
+| `slide-1.png` through `slide-N.png` | Every numbered file represented by the `slides` array must exist, be a file, and be non-empty |
+| Slide count | Between 2 and 10 images, matching Instagram carousel limits |
+
+Files such as `editor-state.json` and the generated SVG files support editing and downloads but are not sent to Buffer.
+
+### Slide-order guarantee
+
+Slide order is treated as part of the post and is never inferred from directory listing order.
+
+The scheduler uses the `content.json` slides array only to determine the number of slides. It then builds the exact ordered file list:
+
+```text
+slide-1.png
+slide-2.png
+slide-3.png
+...
+slide-N.png
+```
+
+Each file is uploaded sequentially. Every Cloudinary URL is appended immediately to the same array, and that array is mapped directly to Buffer's ordered `assets` input. No sorting, parallel result collection, or filename discovery occurs between these steps.
+
+Therefore the order remains:
+
+```text
+Editor/display order
+    -> numbered PNG order
+    -> Cloudinary upload result order
+    -> Buffer asset order
+    -> Instagram carousel order
+```
+
+Saving a slide in the editor replaces its corresponding numbered PNG, so scheduling always uses the latest saved version of that slide. Unsaved browser edits are not included; save the edited slide before scheduling.
+
+### Configuration
+
+Add the following values to `.env`:
+
+```dotenv
+CLOUDINARY_CLOUD_NAME=your_cloud_name
+CLOUDINARY_API_KEY=your_cloudinary_api_key
+CLOUDINARY_API_SECRET=your_cloudinary_api_secret
+CLOUDINARY_FOLDER=finance-content-engine
+
+BUFFER_API_KEY=your_buffer_personal_api_key
+BUFFER_INSTAGRAM_CHANNEL_ID=your_buffer_instagram_channel_id
+```
+
+Configuration details:
+
+| Variable | Purpose |
+|---|---|
+| `CLOUDINARY_CLOUD_NAME` | Identifies the Cloudinary product environment |
+| `CLOUDINARY_API_KEY` | Authenticates Cloudinary upload requests |
+| `CLOUDINARY_API_SECRET` | Signs uploads on the server; never expose this in browser code |
+| `CLOUDINARY_FOLDER` | Optional destination folder for uploaded carousel images |
+| `BUFFER_API_KEY` | Buffer personal API key with permission to create posts |
+| `BUFFER_INSTAGRAM_CHANNEL_ID` | ID of the connected Instagram channel that should receive every scheduled carousel |
+
+The Buffer channel must be an Instagram channel connected to the Buffer account associated with `BUFFER_API_KEY`.
+
+### Scheduling from the dashboard
+
+1. Start the dashboard with `npm run dashboard`.
+2. Generate a new carousel or open a previously completed run.
+3. Make any required slide edits and save each edited slide.
+4. Click **Schedule** on the exact post to publish.
+5. Select a future date and time in India time.
+6. Click **Schedule** in the popup and wait for confirmation.
+
+The requested time must be at least one minute in the future. The popup works in India time, while Buffer receives the corresponding UTC value. For example:
+
+```text
+India time: 2026-07-10 18:30 IST
+Buffer UTC: 2026-07-10T13:00:00.000Z
+```
+
+### Schedule status output
+
+After the selected time passes validation, the scheduling attempt writes `schedule-status.json` inside the selected post directory. Invalid or past times are rejected before uploads begin and do not create a status file.
+
+A successful result contains:
+
+```json
+{
+  "status": "scheduled",
+  "scheduledAt": "2026-07-10T13:00:00.000Z",
+  "scheduledAtIndia": "2026-07-10T18:30",
+  "bufferPostId": "buffer_post_id",
+  "bufferStatus": "scheduled",
+  "bufferChannelId": "instagram_channel_id",
+  "cloudinaryUrls": [
+    "https://res.cloudinary.com/.../slide-1.png",
+    "https://res.cloudinary.com/.../slide-2.png"
+  ],
+  "updatedAt": "2026-07-03T10:00:00.000Z"
+}
+```
+
+The `cloudinaryUrls` array is persisted in the exact order sent to Buffer.
+
+A failed result contains:
+
+```json
+{
+  "status": "error",
+  "scheduledAt": "2026-07-10T13:00:00.000Z",
+  "scheduledAtIndia": "2026-07-10T18:30",
+  "error": "Clear failure message",
+  "updatedAt": "2026-07-03T10:00:00.000Z"
+}
+```
+
+An error status is never displayed as Scheduled. The dashboard shows the failure message and leaves the **Schedule** button available for another attempt.
+
+### Validation and failure behavior
+
+Scheduling stops and reports an error when:
+
+- The caption is missing or empty.
+- `content.json` is missing or invalid.
+- The carousel contains fewer than 2 or more than 10 slides.
+- Any expected numbered PNG is missing, empty, or not a file.
+- The selected time is invalid or is not sufficiently far in the future.
+- A required Cloudinary or Buffer environment variable is missing.
+- A Cloudinary upload fails.
+- Buffer rejects the Instagram post or returns no post ID.
+- The same post is already being scheduled by another request.
+- The post has already been successfully scheduled.
+
+The app writes `status: "scheduled"` only after Buffer returns a post ID. If an upload or Buffer request fails, it writes `status: "error"` and preserves the failure message for the dashboard.
+
+Cloudinary uploads completed before a later failure may remain in the configured Cloudinary folder. They are not treated as a scheduled post and can be removed from Cloudinary if no longer needed.
+
+### Relevant implementation files
+
+| File | Responsibility |
+|---|---|
+| `src/publishing/scheduler.ts` | Readiness validation, India-time conversion, ordered Cloudinary uploads, Buffer mutation, and status persistence |
+| `src/server/dashboard.ts` | Schedule-button visibility, popup UI, scheduling API routes, request locking, and dashboard status display |
+| `src/utils/config.ts` | Cloudinary and Buffer environment configuration |
+| `.env.example` | Credential and channel configuration template |
