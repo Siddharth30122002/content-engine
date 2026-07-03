@@ -1,0 +1,34 @@
+{
+  "name": "finance-content-engine",
+  "version": "1.0.0",
+  "description": "Automated finance topic research, Groq content generation, and Instagram carousel renderer.",
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc && node scripts/copy-assets.mjs",
+    "start": "node dist/index.js",
+    "run": "tsx src/index.ts",
+    "run:once": "tsx src/index.ts --once",
+    "dashboard": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "archiver": "^8.0.0",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "fast-xml-parser": "^5.9.3",
+    "node-cron": "^4.5.0",
+    "p-limit": "^6.2.0",
+    "playwright": "^1.50.1",
+    "slugify": "^1.6.6",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/archiver": "^8.0.0",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.7",
+    "@types/node-cron": "^3.0.11",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}
