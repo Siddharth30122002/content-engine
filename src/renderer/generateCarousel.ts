@@ -47,7 +47,10 @@ export async function generateCarousel(content: CarouselContent, topicName: stri
   const editorState: EditorState = { slides: [] };
 
   try {
-    const page = await browser.newPage({ viewport: { width: 1080, height: 1350 }, deviceScaleFactor: 1 });
+    // deviceScaleFactor renders at higher pixel density (same 1080x1350 CSS layout,
+    // more physical pixels captured) — this is purely a resolution/sharpness setting,
+    // it does not change any sizing, spacing, or design.
+    const page = await browser.newPage({ viewport: { width: 1080, height: 1350 }, deviceScaleFactor: 3 });
 
     for (const [index] of content.slides.entries()) {
       const html = renderSlideDocument({ content, slideIndex: index, theme, brand: config.BRAND_HANDLE });
