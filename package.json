@@ -20,6 +20,8 @@
     "node-cron": "^4.5.0",
     "p-limit": "^6.2.0",
     "playwright": "^1.50.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
     "slugify": "^1.6.6",
     "zod": "^3.24.1"
   },
@@ -28,6 +30,8 @@
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.7",
     "@types/node-cron": "^3.0.11",
+    "@types/react": "^18.3.31",
+    "@types/react-dom": "^18.3.7",
     "tsx": "^4.19.2",
     "typescript": "^5.7.3"
   }

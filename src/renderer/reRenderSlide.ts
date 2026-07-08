@@ -1,70 +1,12 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
+import { renderSlideDocument } from "../design/renderSlide.js";
+import type { Theme } from "../design/theme.js";
 import type { CarouselContent } from "../types/index.js";
 import { config } from "../utils/config.js";
 import { writeJson } from "../utils/fs.js";
 import { buildApplyOverridesScript, type ElementBox } from "./editableElements.js";
-import { buildEnrichedSlide, type DesignSystem } from "./generateCarousel.js";
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const templatePath = path.join(__dirname, "template.html");
-
-const hydrateSlideScript = (payload: unknown) => `
-(() => {
-  const payload = ${JSON.stringify(payload)
-    .replaceAll("</script", "<\\/script")
-    .replaceAll("\u2028", "\\u2028")
-    .replaceAll("\u2029", "\\u2029")};
-  const { slideData, brand, counter, design, slideIndex } = payload;
-  const iconMap = {
-    chart: "IDX", rupee: "₹", shield: "SEC", calendar: "CAL",
-    check: "✓", alert: "!", bank: "BANK", target: "◎"
-  };
-
-  for (const [prop, val] of Object.entries(design.cssVars)) {
-    document.documentElement.style.setProperty(prop, val);
-  }
-
-  document.body.dataset.design  = design.id;
-  document.body.dataset.family  = design.family;
-  document.body.dataset.frame   = design.frame;
-  document.body.dataset.rhythm  = design.rhythm;
-  document.body.dataset.density = design.density;
-  document.body.dataset.shape   = design.shape;
-
-  const slide = document.querySelector("#slide");
-  slide?.setAttribute("data-layout", slideData.layout);
-  slide?.setAttribute("data-slide", String(slideIndex + 1));
-
-  const setText = (sel, val) => {
-    for (const el of document.querySelectorAll(sel)) el.textContent = val ?? "";
-  };
-
-  setText("[data-brand]",   brand);
-  setText("[data-counter]", counter);
-  setText("[data-kicker]",  slideData.eyebrow);
-  setText("[data-heading]", slideData.heading);
-  setText("[data-body]",    slideData.body);
-  setText("[data-callout]", slideData.callout);
-  setText("[data-stat]",    slideData.stat);
-  setText("[data-icon]",    iconMap[slideData.icon ?? "chart"] ?? "◈");
-  setText("[data-motif-a]", design.motifLabels[slideIndex % design.motifLabels.length]);
-  setText("[data-motif-b]", design.motifLabels[(slideIndex + 2) % design.motifLabels.length]);
-  setText("[data-motif-c]", design.motifLabels[(slideIndex + 3) % design.motifLabels.length]);
-
-  const bullets = document.querySelector("[data-bullets]");
-  if (bullets) {
-    bullets.innerHTML = "";
-    for (const bullet of slideData.bullets ?? []) {
-      const li = document.createElement("li");
-      li.textContent = bullet;
-      bullets.appendChild(li);
-    }
-  }
-})()
-`;
 
 async function captureSlideSvg(pngPath: string): Promise<string> {
   const pngBuffer = await readFile(pngPath);
@@ -76,15 +18,22 @@ async function captureSlideSvg(pngPath: string): Promise<string> {
   ].join("\n");
 }
 
+/** The theme is persisted on generation (content.visual.theme) so re-rendering one slide later reproduces identical colors — never recomputed from the topic name at edit time. */
+function requireTheme(content: CarouselContent): Theme {
+  const theme = content.visual?.theme;
+  if (!theme) throw new Error("This topic has no saved design — regenerate it before editing.");
+  return theme;
+}
+
 interface RerenderResult {
   elements: ElementBox[];
 }
 
 /**
- * Re-hydrates the curated template for one slide, then reparents/repositions
- * the edited elements onto #slide per the saved geometry, and overwrites the
- * slide's PNG/SVG in place. Also re-captures the resulting geometry (post
- * reparent, coordinates are stable) so the editor stays in sync.
+ * Re-renders one slide's full HTML document via the design system, applies
+ * saved element overrides from the freeform dashboard editor, and
+ * overwrites that slide's PNG/SVG in place. Also re-captures the resulting
+ * geometry (post reparent, coordinates are stable) so the editor stays in sync.
  */
 export async function rerenderSlide(
   outputDir: string,
@@ -92,36 +41,13 @@ export async function rerenderSlide(
   slideIndex: number,
   elements: ElementBox[]
 ): Promise<RerenderResult> {
-  const rendererDesign = content.visual?.rendererDesign;
-  if (!rendererDesign) throw new Error("This topic has no saved design — regenerate it before editing.");
-
-  const design: DesignSystem = {
-    id: content.visual?.themeId ?? "custom",
-    family: rendererDesign.family,
-    frame: rendererDesign.frame,
-    rhythm: rendererDesign.rhythm,
-    density: rendererDesign.density,
-    shape: rendererDesign.shape,
-    motifLabels: rendererDesign.motifLabels,
-    cssVars: rendererDesign.cssVars
-  };
-
-  const template = await readFile(templatePath, "utf8");
-  const enrichedSlide = buildEnrichedSlide(content, slideIndex);
+  const theme = requireTheme(content);
+  const html = renderSlideDocument({ content, slideIndex, theme, brand: config.BRAND_HANDLE });
 
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1080, height: 1350 }, deviceScaleFactor: 1 });
-    await page.setContent(template, { waitUntil: "domcontentloaded" });
-    await page.evaluate(
-      hydrateSlideScript({
-        slideData: enrichedSlide,
-        brand: config.BRAND_HANDLE,
-        counter: `${slideIndex + 1} / ${content.slides.length}`,
-        design,
-        slideIndex
-      })
-    );
+    await page.setContent(html, { waitUntil: "domcontentloaded" });
     await page.evaluate("document.fonts.ready");
     await page.evaluate(buildApplyOverridesScript(elements));
 
@@ -154,37 +80,15 @@ export async function rerenderCarousel(
   editorState: { slides: { index: number; elements: ElementBox[] }[] },
   previousCount: number
 ): Promise<void> {
-  const rendererDesign = content.visual?.rendererDesign;
-  if (!rendererDesign) throw new Error("This topic has no saved design — regenerate it before editing.");
+  const theme = requireTheme(content);
 
-  const design: DesignSystem = {
-    id: content.visual?.themeId ?? "custom",
-    family: rendererDesign.family,
-    frame: rendererDesign.frame,
-    rhythm: rendererDesign.rhythm,
-    density: rendererDesign.density,
-    shape: rendererDesign.shape,
-    motifLabels: rendererDesign.motifLabels,
-    cssVars: rendererDesign.cssVars
-  };
-
-  const template = await readFile(templatePath, "utf8");
   const browser = await chromium.launch({ headless: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1080, height: 1350 }, deviceScaleFactor: 1 });
 
     for (let index = 0; index < content.slides.length; index++) {
-      const enrichedSlide = buildEnrichedSlide(content, index);
-      await page.setContent(template, { waitUntil: "domcontentloaded" });
-      await page.evaluate(
-        hydrateSlideScript({
-          slideData: enrichedSlide,
-          brand: config.BRAND_HANDLE,
-          counter: `${index + 1} / ${content.slides.length}`,
-          design,
-          slideIndex: index
-        })
-      );
+      const html = renderSlideDocument({ content, slideIndex: index, theme, brand: config.BRAND_HANDLE });
+      await page.setContent(html, { waitUntil: "domcontentloaded" });
       await page.evaluate("document.fonts.ready");
 
       const overrides = editorState.slides.find((s) => s.index === index)?.elements;
