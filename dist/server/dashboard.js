@@ -1485,9 +1485,9 @@ function renderEditorPage() {
   }
 
   function brandPalette() {
-    const vars = (data.content.visual && data.content.visual.rendererDesign && data.content.visual.rendererDesign.cssVars) || {};
-    const picks = ["--accent", "--accent2", "--accent3", "--bg", "--bg2", "--ink"]
-      .map((k) => vars[k]).filter((v) => typeof v === "string" && v.startsWith("#"));
+    const colors = (data.content.visual && data.content.visual.theme && data.content.visual.theme.colors) || {};
+    const picks = ["accent", "accentMuted", "ink", "bg", "surface", "positive", "negative", "warning"]
+      .map((k) => colors[k]).filter((v) => typeof v === "string" && v.startsWith("#"));
     return [...new Set([...picks, "#ffffff", "#0b0f14", "#f59e0b", "#ef4444", "#22c55e"])].slice(0, 10);
   }
 

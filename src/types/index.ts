@@ -37,6 +37,27 @@ export interface CarouselSlide {
   icon?: "chart" | "rupee" | "shield" | "calendar" | "check" | "alert" | "bank" | "target";
 }
 
+/** Resolved design-system theme, persisted on generation so re-rendering a single slide later reproduces identical colors without recomputing. */
+export interface RendererTheme {
+  mode: "light" | "dark";
+  colors: {
+    bg: string;
+    surface: string;
+    surfaceMuted: string;
+    border: string;
+    borderStrong: string;
+    ink: string;
+    inkMuted: string;
+    inkFaint: string;
+    accent: string;
+    accentInk: string;
+    accentMuted: string;
+    positive: string;
+    negative: string;
+    warning: string;
+  };
+}
+
 export interface CarouselContent {
   title: string;
   slides: CarouselSlide[];
@@ -47,15 +68,8 @@ export interface CarouselContent {
     themeId?: string;
     templateFamily?: "explainer" | "checklist" | "myth-fact" | "news-breakdown" | "comparison" | "step-guide";
     tone?: string;
-    rendererDesign?: {
-      family: string;
-      frame: string;
-      rhythm: string;
-      density: string;
-      shape: string;
-      motifLabels: string[];
-      cssVars: Record<string, string>;
-    };
+    /** Resolved by the design system at generation time — see src/design/theme.ts. */
+    theme?: RendererTheme;
     artDirection?: {
       concept?: string;
       mood?: string;

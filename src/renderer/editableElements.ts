@@ -1,11 +1,16 @@
 // ── Freeform element registry ─────────────────────────────────────────────────
 //
-// Every slide is still rendered from the curated CSS template (template.html),
-// but after hydration we snapshot the on-screen box of each meaningful element
-// (heading, body, bullets, decorative motifs, ...) so the dashboard editor can
-// let a user drag/resize/delete/retext them like layers on a canvas. Saving
-// re-hydrates the same template, reparents the edited elements onto #slide as
+// Every slide is rendered server-side by the design system (src/design/) as a
+// full HTML document, then screenshotted by Playwright. After that render we
+// snapshot the on-screen box of each meaningful element (headline, body,
+// bullets, stat, ...) so the dashboard editor can let a user drag/resize/
+// delete/retext them like layers on a canvas. Saving re-renders the same
+// document, then reparents/repositions the edited elements onto #slide as
 // absolutely-positioned boxes matching the saved geometry, then re-screenshots.
+//
+// Selectors below target the `data-el="..."` attributes set by the design
+// system's primitive components (src/design/components/primitives.tsx) —
+// keep the two in sync when either changes.
 
 export interface ElementDef {
   id: string;
@@ -19,22 +24,18 @@ export interface ElementDef {
 }
 
 export const FIXED_ELEMENT_DEFS: ElementDef[] = [
-  { id: "brandMark",  selector: ".mark",              kind: "shape", label: "Brand mark",    editableText: true,  deletable: true },
-  { id: "brandText",  selector: "[data-brand]",       kind: "text",  label: "Brand handle",  editableText: true,  deletable: true },
-  { id: "counter",    selector: ".counter",           kind: "text",  label: "Page counter",  editableText: true,  deletable: true },
-  { id: "kicker",     selector: ".kicker", childTextSelector: "[data-kicker]", kind: "text", label: "Eyebrow", editableText: true, deletable: true },
-  { id: "heading",    selector: "h1",                 kind: "text",  label: "Heading",       editableText: true,  deletable: true },
-  { id: "body",       selector: "p",                  kind: "text",  label: "Body text",     editableText: true,  deletable: true },
-  { id: "visual",     selector: ".visual",            kind: "shape", label: "Icon box",      editableText: true,  deletable: true },
-  { id: "statbox",    selector: ".statbox",           kind: "text",  label: "Stat",          editableText: true,  deletable: true },
-  { id: "callout",    selector: ".callout",           kind: "text",  label: "Callout",       editableText: true,  deletable: true },
-  { id: "footerLeft", selector: ".footer > span",     kind: "text",  label: "Footer note",   editableText: true,  deletable: true },
-  { id: "footerRight",selector: ".footer > strong",   kind: "text",  label: "Footer tag",    editableText: true,  deletable: true },
-  { id: "artifact",   selector: ".artifact", childTextSelector: "[data-motif-a]", kind: "shape", label: "Motif tag", editableText: true, deletable: true },
-  { id: "ticker",     selector: ".ticker",            kind: "shape", label: "Ticker strip",  editableText: true,  deletable: true },
-  { id: "microChart", selector: ".micro-chart",       kind: "shape", label: "Micro chart",   editableText: false, deletable: true },
-  { id: "slash",      selector: ".slash",              kind: "shape", label: "Slash bar",     editableText: false, deletable: true },
-  { id: "orbital",    selector: ".orbital",            kind: "shape", label: "Orbital ring",  editableText: false, deletable: true }
+  { id: "brandMark",   selector: '[data-el="brand-mark"]',   kind: "shape", label: "Brand mark",     editableText: true,  deletable: true },
+  { id: "brandText",   selector: '[data-el="brand-text"]',   kind: "text",  label: "Brand handle",   editableText: true,  deletable: true },
+  { id: "progress",    selector: '[data-el="progress"]',     kind: "shape", label: "Progress dots",  editableText: false, deletable: true },
+  { id: "eyebrow",     selector: '[data-el="eyebrow"]',      kind: "text",  label: "Eyebrow",        editableText: true,  deletable: true },
+  { id: "headline",    selector: '[data-el="headline"]',     kind: "text",  label: "Headline",       editableText: true,  deletable: true },
+  { id: "subhead",     selector: '[data-el="subhead"]',      kind: "text",  label: "Subhead",        editableText: true,  deletable: true },
+  { id: "body",        selector: '[data-el="body"]',         kind: "text",  label: "Body text",      editableText: true,  deletable: true },
+  { id: "quote",       selector: '[data-el="quote"]',        kind: "text",  label: "Quote",          editableText: true,  deletable: true },
+  { id: "stat",        selector: '[data-el="stat"]',         kind: "text",  label: "Statistic",      editableText: true,  deletable: true },
+  { id: "callout",     selector: '[data-el="callout"]', childTextSelector: "span", kind: "text", label: "Callout", editableText: true, deletable: true },
+  { id: "footerLeft",  selector: '[data-el="footer-left"]',  kind: "text",  label: "Footer note",    editableText: true,  deletable: true },
+  { id: "footerRight", selector: '[data-el="footer-right"]', kind: "text",  label: "Footer tag",     editableText: true,  deletable: true },
 ];
 
 export interface ElementBox {
@@ -73,7 +74,7 @@ export interface EditorState {
 
 const defsLiteral = () => JSON.stringify(FIXED_ELEMENT_DEFS);
 
-/** Browser-side script (returns ElementBox[]) run right after a slide is hydrated. */
+/** Browser-side script (returns ElementBox[]) run right after a slide document has loaded. */
 export const captureElementsScript = `
 (() => {
   const defs = ${defsLiteral()};
@@ -107,8 +108,8 @@ export const captureElementsScript = `
     if (box) results.push(box);
   }
 
-  const lis = [...document.querySelectorAll("ul[data-bullets] > li")];
-  lis.forEach((li, i) => {
+  const bulletItems = [...document.querySelectorAll('[data-el="bullet-item"]')];
+  bulletItems.forEach((li, i) => {
     const rect = li.getBoundingClientRect();
     const cs = getComputedStyle(li);
     results.push({
@@ -127,7 +128,7 @@ export const captureElementsScript = `
 })()
 `;
 
-/** Browser-side script applying saved ElementBox[] overrides onto a freshly-hydrated slide. */
+/** Browser-side script applying saved ElementBox[] overrides onto a freshly-loaded slide document. */
 export const buildApplyOverridesScript = (elements: ElementBox[]) => `
 (() => {
   const defs = ${defsLiteral()};
@@ -137,13 +138,13 @@ export const buildApplyOverridesScript = (elements: ElementBox[]) => `
   const findEl = (id) => {
     if (id.startsWith("bullet-")) {
       const idx = Number.parseInt(id.slice(7), 10);
-      return [...document.querySelectorAll("ul[data-bullets] > li")][idx] ?? null;
+      return [...document.querySelectorAll('[data-el="bullet-item"]')][idx] ?? null;
     }
-    // User-created elements (id "custom-...") don't exist in the template —
+    // User-created elements (id "custom-...") don't exist in the render —
     // materialise a fresh div for them so the editor can add text/shape layers.
     if (id.startsWith("custom-")) {
       const div = document.createElement("div");
-      div.style.fontFamily = "var(--body-font)";
+      div.style.fontFamily = "inherit";
       div.style.display = "flex";
       div.style.alignItems = "center";
       div.style.overflow = "hidden";
@@ -162,8 +163,7 @@ export const buildApplyOverridesScript = (elements: ElementBox[]) => `
 
     // Reparent onto #slide so absolute positioning is always relative to the
     // same origin the geometry was captured against, regardless of original
-    // container (topbar/content/footer/motif-layer all have their own
-    // positioning contexts).
+    // container (header/content/footer all have their own positioning contexts).
     slide.appendChild(el);
 
     el.style.position = "absolute";
