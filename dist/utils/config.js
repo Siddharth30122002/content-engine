@@ -3,6 +3,7 @@ import { z } from "zod";
 const envSchema = z.object({
     GROQ_API_KEY: z.string().min(1, "GROQ_API_KEY is required"),
     GROQ_MODEL: z.string().default("llama-3.3-70b-versatile"),
+    DATABASE_URL: z.string().min(1, "DATABASE_URL is required"),
     BRAND_HANDLE: z.string().default("@yourfinancepage"),
     OUTPUT_DIR: z.string().default("output"),
     SCHEDULE_CRON: z.string().default("0 9 * * *"),

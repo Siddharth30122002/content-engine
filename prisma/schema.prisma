@@ -1,0 +1,47 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ContentScheduleStatus {
+  NONE
+  SCHEDULED
+  ERROR
+}
+
+// One row per generated carousel topic. `outputDir` is the path relative to
+// OUTPUT_DIR (e.g. "2026-07-09/run-110739-132/building-a-1-crore-corpus-with-sip")
+// and is the stable key tying a DB row back to its on-disk assets (PNGs, JSON, caption).
+model ContentPost {
+  id                 String                @id @default(cuid())
+  date               String
+  runId              String
+  folder             String
+  outputDir          String                @unique
+  title              String
+  angle              String?
+  score              Int?
+  virality           Int?
+  educationalValue   Int?
+  indianRelevance    Int?
+  saveSharePotential Int?
+  rationale          String?
+  caption            String?
+  scheduleStatus     ContentScheduleStatus @default(NONE)
+  scheduledAt        DateTime?
+  scheduledAtIndia   String?
+  bufferPostId       String?
+  bufferStatus       String?
+  bufferChannelId    String?
+  cloudinaryUrls     String[]              @default([])
+  scheduleError      String?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
+
+  @@index([date])
+  @@index([scheduleStatus])
+}

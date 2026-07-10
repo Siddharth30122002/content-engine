@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { applyScheduleStatus } from "../db/contentPosts.js";
 import type { CarouselContent } from "../types/index.js";
 import { config } from "../utils/config.js";
 import { writeJson } from "../utils/fs.js";
@@ -25,6 +26,11 @@ export interface ScheduleReadiness {
 }
 
 export interface ScheduleCarouselInput {
+  outputDir: string;
+  scheduleLocalIndia: string;
+}
+
+export interface RescheduleCarouselInput {
   outputDir: string;
   scheduleLocalIndia: string;
 }
@@ -157,6 +163,58 @@ async function createBufferInstagramCarousel(caption: string, imageUrls: string[
   return { postId: result.post.id, status: result.post.status ?? "scheduled", channelId };
 }
 
+/**
+ * Reschedules an already-created Buffer post via the `editPost` mutation
+ * (Buffer GraphQL API — https://developers.buffer.com/reference.html#mutation-editpost).
+ * `EditPostInput` requires `id`, `schedulingType`, and `mode`; `dueAt` is the
+ * field that actually moves the post's scheduled time. Returns the same shape
+ * as `createBufferInstagramCarousel` so callers can treat both uniformly.
+ */
+async function editBufferPostSchedule(postId: string, dueAt: string) {
+  const apiKey = required(config.BUFFER_API_KEY, "BUFFER_API_KEY");
+
+  const query = `
+    mutation RescheduleInstagramCarousel($input: EditPostInput!) {
+      editPost(input: $input) {
+        ... on PostActionSuccess {
+          post { id dueAt status }
+        }
+        ... on MutationError {
+          message
+        }
+      }
+    }
+  `;
+
+  const variables = {
+    input: {
+      id: postId,
+      schedulingType: "automatic",
+      mode: "customScheduled",
+      dueAt
+    }
+  };
+
+  const response = await fetch("https://api.buffer.com", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${apiKey}`
+    },
+    body: JSON.stringify({ query, variables })
+  });
+  const data = await response.json().catch(() => ({})) as {
+    data?: { editPost?: { post?: { id?: string; status?: string }; message?: string } };
+    errors?: { message?: string }[];
+  };
+
+  const result = data.data?.editPost;
+  if (!response.ok || data.errors?.length || !result?.post?.id) {
+    throw new Error(result?.message ?? data.errors?.[0]?.message ?? "Buffer reschedule failed.");
+  }
+  return { postId: result.post.id, status: result.post.status ?? "scheduled" };
+}
+
 export async function getScheduleReadiness(outputDir: string): Promise<ScheduleReadiness> {
   try {
     const content = JSON.parse(await readFile(path.join(outputDir, "content.json"), "utf8")) as CarouselContent;
@@ -220,6 +278,7 @@ export async function scheduleCarouselPost(input: ScheduleCarouselInput): Promis
       updatedAt: new Date().toISOString()
     };
     await writeJson(path.join(input.outputDir, "schedule-status.json"), status);
+    await applyScheduleStatus(input.outputDir, status);
     logger.info("Carousel scheduled", { outputDir: input.outputDir, bufferPostId: buffer.postId });
     return status;
   } catch (error) {
@@ -231,6 +290,55 @@ export async function scheduleCarouselPost(input: ScheduleCarouselInput): Promis
       updatedAt: new Date().toISOString()
     };
     await writeJson(path.join(input.outputDir, "schedule-status.json"), status);
+    await applyScheduleStatus(input.outputDir, status);
+    throw error;
+  }
+}
+
+/**
+ * Moves an already-scheduled post to a new time via Buffer's `editPost`
+ * mutation. Requires a prior successful `scheduleCarouselPost` call (we need
+ * its `bufferPostId`); Cloudinary URLs and the Buffer channel are carried
+ * forward unchanged since only the due time is being edited.
+ */
+export async function reschedulePost(input: RescheduleCarouselInput): Promise<ScheduleStatus> {
+  const dueAtDate = parseIndiaDateTime(input.scheduleLocalIndia);
+  const dueAt = dueAtDate.toISOString();
+
+  const existing = await readScheduleStatus(input.outputDir);
+  if (!existing?.bufferPostId) {
+    throw new Error("This post has not been scheduled yet — schedule it first.");
+  }
+
+  try {
+    const buffer = await editBufferPostSchedule(existing.bufferPostId, dueAt);
+    const status: ScheduleStatus = {
+      status: "scheduled",
+      scheduledAt: dueAt,
+      scheduledAtIndia: input.scheduleLocalIndia,
+      bufferPostId: buffer.postId,
+      bufferStatus: buffer.status,
+      bufferChannelId: existing.bufferChannelId,
+      cloudinaryUrls: existing.cloudinaryUrls,
+      updatedAt: new Date().toISOString()
+    };
+    await writeJson(path.join(input.outputDir, "schedule-status.json"), status);
+    await applyScheduleStatus(input.outputDir, status);
+    logger.info("Carousel rescheduled", { outputDir: input.outputDir, bufferPostId: buffer.postId });
+    return status;
+  } catch (error) {
+    const status: ScheduleStatus = {
+      status: "error",
+      scheduledAt: dueAt,
+      scheduledAtIndia: input.scheduleLocalIndia,
+      bufferPostId: existing.bufferPostId,
+      bufferChannelId: existing.bufferChannelId,
+      cloudinaryUrls: existing.cloudinaryUrls,
+      error: error instanceof Error ? error.message : "Reschedule failed.",
+      updatedAt: new Date().toISOString()
+    };
+    await writeJson(path.join(input.outputDir, "schedule-status.json"), status);
+    await applyScheduleStatus(input.outputDir, status);
     throw error;
   }
 }

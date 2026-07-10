@@ -32,7 +32,8 @@ export async function rerenderSlide(outputDir, content, slideIndex, elements) {
     const html = renderSlideDocument({ content, slideIndex, theme, brand: config.BRAND_HANDLE });
     const browser = await chromium.launch({ headless: true });
     try {
-        const page = await browser.newPage({ viewport: { width: 1080, height: 1350 }, deviceScaleFactor: 1 });
+        // Match generateCarousel.ts's resolution so re-rendered slides stay as sharp as freshly generated ones.
+        const page = await browser.newPage({ viewport: { width: 1080, height: 1350 }, deviceScaleFactor: 3 });
         await page.setContent(html, { waitUntil: "domcontentloaded" });
         await page.evaluate("document.fonts.ready");
         await page.evaluate(buildApplyOverridesScript(elements));
@@ -61,7 +62,8 @@ export async function rerenderCarousel(outputDir, content, editorState, previous
     const theme = requireTheme(content);
     const browser = await chromium.launch({ headless: true });
     try {
-        const page = await browser.newPage({ viewport: { width: 1080, height: 1350 }, deviceScaleFactor: 1 });
+        // Match generateCarousel.ts's resolution so re-rendered slides stay as sharp as freshly generated ones.
+        const page = await browser.newPage({ viewport: { width: 1080, height: 1350 }, deviceScaleFactor: 3 });
         for (let index = 0; index < content.slides.length; index++) {
             const html = renderSlideDocument({ content, slideIndex: index, theme, brand: config.BRAND_HANDLE });
             await page.setContent(html, { waitUntil: "domcontentloaded" });

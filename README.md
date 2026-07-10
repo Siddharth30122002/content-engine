@@ -10,7 +10,8 @@ Automated Indian finance Instagram carousel generator. Researches live trends an
 2. **Ranks** the top 3 topics with Groq, enforcing diversity (one news-based, one explainer, one practical guide)
 3. **Generates** a 7-slide carousel per topic: structured slide fields (heading, body, eyebrow, bullets, stat, callout, icon), caption, CTA, and hashtags — all with specific Indian context (₹ numbers, SEBI/RBI/NSE references, named products)
 4. **Renders** PNG slides via Playwright/Chromium using a procedural design system with 9 distinct visual families and topic-specific color palettes
-5. **Serves** a dark-themed dashboard to preview, copy captions, download ZIPs, and trigger runs on demand
+5. **Indexes** every generated post into Postgres (shared with the `X-scraper` and `reddit-monitor` apps) for fast date-filtered listing and deletion
+6. **Serves** a dark-themed dashboard to preview, filter by date, copy captions, download ZIPs, schedule/reschedule to Instagram via Buffer, delete old posts, and trigger runs on demand
 
 ---
 
@@ -23,6 +24,24 @@ cp .env.example .env
 ```
 
 Set `GROQ_API_KEY` in `.env`. Everything else has sensible defaults.
+
+### Database (shared with X-scraper and reddit-monitor)
+
+Generated posts are indexed into the **same Postgres database** as the `X-scraper` and `reddit-monitor` apps (`x_engagement_dashboard`), in a dedicated `ContentPost` table — no collision with those apps' tables.
+
+The database itself is started from X-scraper's docker-compose (there's no separate one here):
+
+```bash
+cd ../X-scraper && docker compose up -d
+```
+
+Then generate the Prisma client for content-engine:
+
+```bash
+npm run prisma:generate
+```
+
+Schema changes: this repo's `prisma/migrations/` only contains content-engine's own migrations. Since the DB is shared, do **not** run `prisma migrate dev` here — it will detect the other apps' tables as "drift" and offer to reset the whole schema. Instead, write the migration SQL by hand, apply it with `psql`/`docker exec`, then run `npx prisma migrate resolve --applied <migration_name>` to register it.
 
 ---
 
@@ -58,6 +77,7 @@ Runs on the cron defined by `SCHEDULE_CRON` (default: `0 9 * * *` = 9 AM IST dai
 |---|---|---|
 | `GROQ_API_KEY` | **required** | Groq API key |
 | `GROQ_MODEL` | `llama-3.3-70b-versatile` | Groq model for ranking + content |
+| `DATABASE_URL` | **required** | Postgres connection string — shared with `X-scraper`/`reddit-monitor` (`x_engagement_dashboard`) |
 | `CLOUDINARY_CLOUD_NAME` | — | Cloudinary product environment name |
 | `CLOUDINARY_API_KEY` | — | Cloudinary API key |
 | `CLOUDINARY_API_SECRET` | — | Cloudinary API secret |
@@ -92,8 +112,33 @@ output/
             ├── slide-6.png
             ├── slide-7.png
             ├── content.json          ← full slide content + art direction
-            └── caption.txt           ← ready-to-paste Instagram caption + hashtags
+            ├── caption.txt           ← ready-to-paste Instagram caption + hashtags
+            ├── editor-state.json     ← element geometry for the freeform editor
+            └── schedule-status.json  ← present once scheduled/rescheduled — Buffer + Cloudinary result
 ```
+
+Every topic folder generated here is also mirrored into the `ContentPost` table in Postgres (see [Database](#database-shared-with-x-scraper-and-reddit-monitor) above) — the DB row is what powers date filtering and deletion in the dashboard, while the files on disk remain the source of truth for the actual images/content.
+
+---
+
+## Database schema
+
+One `ContentPost` row per generated topic folder, keyed by `outputDir` (the path relative to `OUTPUT_DIR`, e.g. `2026-07-10/run-110739-132/building-a-1-crore-corpus-with-sip`):
+
+| Field | Description |
+|---|---|
+| `date`, `runId`, `folder` | Mirror the on-disk folder structure |
+| `outputDir` | Unique key tying the row back to its files on disk |
+| `title`, `angle`, `rationale` | From the ranked topic |
+| `score`, `virality`, `educationalValue`, `indianRelevance`, `saveSharePotential` | Ranking scores, shown as badges in the dashboard |
+| `caption` | Kept in sync with `caption.txt` on every save/regenerate |
+| `scheduleStatus` | `NONE` \| `SCHEDULED` \| `ERROR` |
+| `scheduledAt`, `scheduledAtIndia` | UTC and India-local scheduled time |
+| `bufferPostId`, `bufferStatus`, `bufferChannelId` | Buffer's post reference, used to reschedule later |
+| `cloudinaryUrls` | The uploaded slide URLs, in carousel order |
+| `scheduleError` | Populated when scheduling/rescheduling fails |
+
+Writes to this table are **write-through and best-effort**: generation, scheduling, rescheduling, and caption saves all write to disk first (or as the primary action) and then sync the DB row. A DB write failure is logged but never fails the underlying operation — the files on disk are always the durable source of truth. **Deletion is the one exception**: it removes the DB row first and only deletes on-disk files if that succeeds, so a partial failure never leaves files gone with a DB row still pointing at them.
 
 ---
 
@@ -216,10 +261,13 @@ All design parameters are stored in `content.json` under `visual.rendererDesign`
 - **Download ZIP** — all 7 PNGs + `content.json` + `caption.txt` in one archive
 - **Content JSON** — open raw content in new tab
 - **Schedule carousel** — choose an India-time date, upload slides to Cloudinary in order, and schedule them on the configured Instagram channel through Buffer
+- **Reschedule carousel** — once a post is scheduled, a **Reschedule** button appears to move it to a new date/time via Buffer's `editPost` mutation, without re-uploading images or changing the caption
+- **Delete post** — permanently removes a post's images/JSON from disk and its row from Postgres, with a confirmation prompt; use this to reclaim disk space from old runs
+- **Date filter** — a dropdown above the run history filters the entire view down to a single date, backed by the shared Postgres index
 - **Auto-refresh** — polls every 2.5 seconds while running
 - **Date grouping** — runs grouped by IST date, newest first, collapsible sections
 
-Captions are editable until the post is successfully scheduled in Buffer. Manual saves update both `caption.txt` and `content.json`; AI regeneration rewrites the caption, CTA, and hashtags from the existing slide content.
+Captions are editable until the post is successfully scheduled in Buffer. Manual saves update both `caption.txt` and `content.json`; AI regeneration rewrites the caption, CTA, and hashtags from the existing slide content. Both writes are also mirrored into the `ContentPost.caption` column in Postgres.
 
 ---
 
@@ -301,6 +349,15 @@ Buffer receives Instagram metadata equivalent to:
 ```
 
 Multiple ordered image assets combined with the Instagram `post` type produce an Instagram carousel.
+
+### Rescheduling flow
+
+Once a post is scheduled, its **Schedule** button is replaced by a **Reschedule** button:
+
+1. Clicking **Reschedule** opens the same popup, prefilled with the currently scheduled India time.
+2. On submit, the server calls Buffer's `editPost` mutation with the existing `bufferPostId` and the new `dueAt` — no re-upload to Cloudinary and no caption change, only the scheduled time moves.
+3. `schedule-status.json` and the `ContentPost` row are updated with the new time and Buffer's response.
+4. Rescheduling a post that was never scheduled (no `bufferPostId` on file) is rejected before any Buffer request is made, with the error "This post has not been scheduled yet — schedule it first."
 
 ### Required generated outputs
 
@@ -387,9 +444,9 @@ The Buffer channel must be an Instagram channel connected to the Buffer account 
 1. Start the dashboard with `npm run dashboard`.
 2. Generate a new carousel or open a previously completed run.
 3. Make any required slide edits and save each edited slide.
-4. Click **Schedule** on the exact post to publish.
+4. Click **Schedule** on the exact post to publish (or **Reschedule** if it's already scheduled).
 5. Select a future date and time in India time.
-6. Click **Schedule** in the popup and wait for confirmation.
+6. Click **Schedule** (or **Reschedule**) in the popup and wait for confirmation.
 
 The requested time must be at least one minute in the future. The popup works in India time, while Buffer receives the corresponding UTC value. For example:
 
@@ -455,11 +512,24 @@ The app writes `status: "scheduled"` only after Buffer returns a post ID. If an 
 
 Cloudinary uploads completed before a later failure may remain in the configured Cloudinary folder. They are not treated as a scheduled post and can be removed from Cloudinary if no longer needed.
 
+### Deleting a post
+
+Every topic card has a **Delete** button. Clicking it prompts for confirmation, then:
+
+1. `DELETE /api/posts/:date/:folder` (or `/:date/:runId/:folder`) deletes the `ContentPost` row from Postgres.
+2. Only if that succeeds, the entire topic folder (`content.json`, `caption.txt`, `editor-state.json`, `schedule-status.json`, all PNGs/SVGs) is removed from disk with `fs.rm(..., { recursive: true, force: true })`.
+3. This is irreversible — there is no undo. Scheduling a post to Instagram through Buffer beforehand is unaffected by deleting the local post; delete only removes the local record and files.
+
+Deleting is blocked (409) while the same post is mid-schedule/mid-reschedule, to avoid racing a Buffer request against a delete.
+
 ### Relevant implementation files
 
 | File | Responsibility |
 |---|---|
-| `src/publishing/scheduler.ts` | Readiness validation, India-time conversion, ordered Cloudinary uploads, Buffer mutation, and status persistence |
-| `src/server/dashboard.ts` | Schedule-button visibility, popup UI, scheduling API routes, request locking, and dashboard status display |
-| `src/utils/config.ts` | Cloudinary and Buffer environment configuration |
-| `.env.example` | Credential and channel configuration template |
+| `prisma/schema.prisma` | `ContentPost` table definition (shared Postgres database) |
+| `src/db/prisma.ts` | Prisma client singleton |
+| `src/db/contentPosts.ts` | Write-through DB sync: upsert on generation, schedule/reschedule status, caption updates, delete |
+| `src/publishing/scheduler.ts` | Readiness validation, India-time conversion, ordered Cloudinary uploads, Buffer `createPost`/`editPost` mutations, and status persistence (disk + DB) |
+| `src/server/dashboard.ts` | Schedule/reschedule/delete button visibility, popup UI, date filter, API routes, request locking, and dashboard status display |
+| `src/utils/config.ts` | Database, Cloudinary, and Buffer environment configuration |
+| `.env.example` | Credential, database, and channel configuration template |

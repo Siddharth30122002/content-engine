@@ -1,6 +1,7 @@
 import path from "node:path";
 import { generateContent } from "./ai/generateContent.js";
 import { rankTopics } from "./ai/rankTopics.js";
+import { upsertGeneratedPost } from "./db/contentPosts.js";
 import { fetchTrendingFinanceTopics } from "./research/index.js";
 import { generateCarousel } from "./renderer/generateCarousel.js";
 import { config } from "./utils/config.js";
@@ -49,6 +50,14 @@ export async function runEngine(onProgress) {
             outputDir: rendered.outputDir,
             slides: rendered.slidePaths,
             svgs: rendered.svgPaths
+        });
+        await upsertGeneratedPost({
+            outputDir: rendered.outputDir,
+            date: todayInIndia(),
+            runId,
+            folder: path.basename(rendered.outputDir),
+            topic,
+            caption: `${content.caption}\n\n${content.cta}\n\n${content.hashtags.join(" ")}`
         });
     }
     const finishedAt = new Date().toISOString();

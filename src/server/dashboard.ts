@@ -1,14 +1,16 @@
 import { createReadStream } from "node:fs";
-import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { ZipArchive, type ArchiverError } from "archiver";
 import express from "express";
 import cron from "node-cron";
 import { regenerateCaption } from "../ai/regenerateCaption.js";
+import { deleteContentPost, updatePostCaption } from "../db/contentPosts.js";
 import { runEngine } from "../engine.js";
 import {
   getScheduleReadiness,
   readScheduleStatus,
+  reschedulePost,
   scheduleCarouselPost,
   type ScheduleStatus
 } from "../publishing/scheduler.js";
@@ -33,7 +35,10 @@ interface DashboardTopic {
   downloadUrl: string;
   editorUrl: string;
   scheduleUrl: string;
+  rescheduleUrl: string;
+  deleteUrl: string;
   canSchedule: boolean;
+  canReschedule: boolean;
   schedule?: ScheduleStatus;
   scores?: Pick<RankedTopic, "score" | "virality" | "educationalValue" | "indianRelevance" | "saveSharePotential" | "angle" | "rationale">;
 }
@@ -66,6 +71,7 @@ interface RunState {
 const runState: RunState = { running: false, events: [] };
 const schedulingPosts = new Set<string>();
 const regeneratingCaptions = new Set<string>();
+const deletingPosts = new Set<string>();
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -112,8 +118,11 @@ const topicFromGenerated = async (item: GeneratedTopic, fallbackDate: string): P
     caption,
     downloadUrl: `/download/${downloadParts.map(encodeURIComponent).join("/")}`,
     editorUrl:   `/editor/${outputParts.map(encodeURIComponent).join("/")}`,
-    scheduleUrl: `/api/schedule/${outputParts.map(encodeURIComponent).join("/")}`,
+    scheduleUrl:   `/api/schedule/${outputParts.map(encodeURIComponent).join("/")}`,
+    rescheduleUrl: `/api/reschedule/${outputParts.map(encodeURIComponent).join("/")}`,
+    deleteUrl:     `/api/posts/${outputParts.map(encodeURIComponent).join("/")}`,
     canSchedule: readiness.ready && schedule?.status !== "scheduled",
+    canReschedule: schedule?.status === "scheduled",
     schedule,
     scores: {
       score:             item.topic.score,
@@ -353,6 +362,9 @@ function renderDashboard() {
     }
 
     .btn-ghost:hover { background: rgba(255,255,255,0.08); }
+
+    .btn-danger { background: rgba(239,68,68,0.14); color: var(--red); border: 1px solid rgba(239,68,68,0.3); }
+    .btn-danger:hover { background: rgba(239,68,68,0.22); }
 
     .btn-icon {
       padding: 7px; background: var(--surface2);
@@ -792,6 +804,13 @@ function renderDashboard() {
   </div>
 
   <!-- Run history -->
+  <div class="panel" style="margin-bottom:16px">
+    <div class="panel-body" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <label for="dateFilter" style="font-size:13px;font-weight:700;color:var(--subtle)">Filter by date</label>
+      <select id="dateFilter" class="btn btn-ghost" style="min-width:180px"></select>
+      <span id="dateFilterCount" style="font-size:12px;color:var(--subtle)"></span>
+    </div>
+  </div>
   <div id="runsContainer"></div>
 </main>
 
@@ -1025,6 +1044,12 @@ function renderDashboard() {
                           Schedule
                         </button>
                       \` : ""}
+                      \${topic.canReschedule ? \`
+                        <button class="btn btn-ghost reschedule-btn" type="button" data-url="\${esc(topic.rescheduleUrl)}" data-title="\${esc(topic.title)}" data-prefill="\${esc(topic.schedule?.scheduledAtIndia ?? "")}">
+                          <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+                          Reschedule
+                        </button>
+                      \` : ""}
                       <a class="btn btn-ghost" href="\${topic.editorUrl}">
                         <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></svg>
                         Edit
@@ -1041,6 +1066,10 @@ function renderDashboard() {
                         <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
                         JSON
                       </a>
+                      <button class="btn btn-danger delete-btn" type="button" data-url="\${esc(topic.deleteUrl)}" data-title="\${esc(topic.title)}">
+                        <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                        Delete
+                      </button>
                     </div>
                   </div>
                   <div class="caption-editor" data-caption-editor data-api-url="\${esc(topic.captionApiUrl)}">
@@ -1104,13 +1133,13 @@ function renderDashboard() {
     scheduleError.textContent = "";
   }
 
-  function openScheduleModal(url, title) {
-    activeSchedule = { url, title };
+  function openScheduleModal(url, title, opts = {}) {
+    activeSchedule = { url, title, actionLabel: opts.actionLabel || "Schedule" };
     scheduleTopic.textContent = title;
-    scheduleTime.value = indiaDatetimeInputValue();
+    scheduleTime.value = opts.prefill || indiaDatetimeInputValue();
     scheduleTime.min = indiaDatetimeInputValue(1);
     scheduleSubmit.disabled = false;
-    scheduleSubmit.textContent = "Schedule";
+    scheduleSubmit.textContent = activeSchedule.actionLabel;
     scheduleError.classList.remove("show");
     scheduleError.textContent = "";
     scheduleModal.classList.add("open");
@@ -1118,10 +1147,42 @@ function renderDashboard() {
   }
 
   $("#runsContainer").addEventListener("click", (event) => {
-    const btn = event.target.closest(".schedule-btn");
-    if (!btn) return;
-    openScheduleModal(btn.dataset.url, btn.dataset.title);
+    const scheduleBtn = event.target.closest(".schedule-btn");
+    if (scheduleBtn) { openScheduleModal(scheduleBtn.dataset.url, scheduleBtn.dataset.title); return; }
+
+    const rescheduleBtn = event.target.closest(".reschedule-btn");
+    if (rescheduleBtn) {
+      openScheduleModal(rescheduleBtn.dataset.url, rescheduleBtn.dataset.title, {
+        prefill: rescheduleBtn.dataset.prefill || undefined,
+        actionLabel: "Reschedule"
+      });
+      return;
+    }
+
+    const deleteBtn = event.target.closest(".delete-btn");
+    if (deleteBtn) { handleDelete(deleteBtn); return; }
   });
+
+  async function handleDelete(btn) {
+    const title = btn.dataset.title;
+    if (!confirm(\`Delete "\${title}"? This permanently removes its images and data from disk and the database. This cannot be undone.\`)) return;
+
+    const orig = btn.innerHTML;
+    btn.disabled = true;
+    btn.textContent = "Deleting...";
+    try {
+      const response = await fetch(btn.dataset.url, { method: "DELETE" });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok || !data.ok) throw new Error(data.error || "Delete failed.");
+      lastRunsKey = "";
+      showToast("Post deleted.");
+      await refresh();
+    } catch (error) {
+      showToast(error.message || "Delete failed.");
+      btn.disabled = false;
+      btn.innerHTML = orig;
+    }
+  }
 
   $("#scheduleClose").addEventListener("click", closeScheduleModal);
   $("#scheduleCancel").addEventListener("click", closeScheduleModal);
@@ -1132,8 +1193,9 @@ function renderDashboard() {
   scheduleForm.addEventListener("submit", async (event) => {
     event.preventDefault();
     if (!activeSchedule) return;
+    const isReschedule = activeSchedule.actionLabel === "Reschedule";
     scheduleSubmit.disabled = true;
-    scheduleSubmit.textContent = "Scheduling...";
+    scheduleSubmit.textContent = isReschedule ? "Rescheduling..." : "Scheduling...";
     scheduleError.classList.remove("show");
 
     try {
@@ -1143,17 +1205,17 @@ function renderDashboard() {
         body: JSON.stringify({ scheduleLocalIndia: scheduleTime.value })
       });
       const data = await response.json().catch(() => ({}));
-      if (!response.ok || !data.ok) throw new Error(data.error || "Scheduling failed.");
+      if (!response.ok || !data.ok) throw new Error(data.error || (isReschedule ? "Reschedule failed." : "Scheduling failed."));
       closeScheduleModal();
       lastRunsKey = "";
-      showToast("Post scheduled in Buffer.");
+      showToast(isReschedule ? "Post rescheduled in Buffer." : "Post scheduled in Buffer.");
       await refresh();
     } catch (error) {
-      scheduleError.textContent = error.message || "Scheduling failed.";
+      scheduleError.textContent = error.message || (isReschedule ? "Reschedule failed." : "Scheduling failed.");
       scheduleError.classList.add("show");
     } finally {
       scheduleSubmit.disabled = false;
-      scheduleSubmit.textContent = "Schedule";
+      scheduleSubmit.textContent = activeSchedule?.actionLabel || "Schedule";
     }
   });
 
@@ -1236,6 +1298,35 @@ function renderDashboard() {
     }
   });
 
+  // ── Date filter ────────────────────────────────────────────────────────────
+
+  let allDates = [];
+  let selectedDateFilter = "all";
+  const dateFilterSelect = $("#dateFilter");
+  const dateFilterCount = $("#dateFilterCount");
+
+  function applyDateFilter() {
+    const options = ["all", ...allDates.map((dg) => dg.date)];
+    if (!options.includes(selectedDateFilter)) selectedDateFilter = "all";
+    if (dateFilterSelect.dataset.options !== JSON.stringify(options)) {
+      dateFilterSelect.dataset.options = JSON.stringify(options);
+      dateFilterSelect.innerHTML = options.map((opt) =>
+        \`<option value="\${esc(opt)}">\${opt === "all" ? "All dates" : esc(opt)}</option>\`
+      ).join("");
+      dateFilterSelect.value = selectedDateFilter;
+    }
+
+    const filtered = selectedDateFilter === "all" ? allDates : allDates.filter((dg) => dg.date === selectedDateFilter);
+    const topicCount = filtered.reduce((n, dg) => n + dg.runs.reduce((m, r) => m + r.topics.length, 0), 0);
+    dateFilterCount.textContent = \`\${topicCount} post\${topicCount === 1 ? "" : "s"}\`;
+    renderRuns(filtered);
+  }
+
+  dateFilterSelect.addEventListener("change", () => {
+    selectedDateFilter = dateFilterSelect.value;
+    applyDateFilter();
+  });
+
   // ── Polling ────────────────────────────────────────────────────────────────
 
   async function refresh() {
@@ -1245,7 +1336,10 @@ function renderDashboard() {
         fetch("/api/runs")
       ]);
       if (statusResp.ok) renderStatus(await statusResp.json());
-      if (runsResp.ok)   renderRuns(await runsResp.json());
+      if (runsResp.ok) {
+        allDates = await runsResp.json();
+        applyDateFilter();
+      }
     } catch { /* network blip — ignore */ }
   }
 
@@ -2126,6 +2220,67 @@ export function startDashboard(options: DashboardOptions = {}) {
   app.post("/api/schedule/:date/:folder", scheduleOutput);
   app.post("/api/schedule/:date/:runId/:folder", scheduleOutput);
 
+  const rescheduleOutput = async (req: express.Request, res: express.Response) => {
+    const { target } = resolveEditorTarget(req);
+    if (!target) { res.status(400).json({ ok: false, error: "Invalid output path." }); return; }
+
+    const scheduleLocalIndia = req.body?.scheduleLocalIndia;
+    if (typeof scheduleLocalIndia !== "string") {
+      res.status(400).json({ ok: false, error: "Choose a valid schedule date and time." });
+      return;
+    }
+    if (schedulingPosts.has(target)) {
+      res.status(409).json({ ok: false, error: "This post is already being scheduled." });
+      return;
+    }
+
+    try {
+      schedulingPosts.add(target);
+      const schedule = await reschedulePost({ outputDir: target, scheduleLocalIndia });
+      res.json({ ok: true, schedule });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Reschedule failed.";
+      logger.error("Carousel reschedule failed", { outputDir: target, error: message });
+      res.status(500).json({ ok: false, error: message });
+    } finally {
+      schedulingPosts.delete(target);
+    }
+  };
+
+  app.post("/api/reschedule/:date/:folder", rescheduleOutput);
+  app.post("/api/reschedule/:date/:runId/:folder", rescheduleOutput);
+
+  const deleteOutput = async (req: express.Request, res: express.Response) => {
+    const { target } = resolveEditorTarget(req);
+    if (!target) { res.status(400).json({ ok: false, error: "Invalid output path." }); return; }
+    if (schedulingPosts.has(target)) {
+      res.status(409).json({ ok: false, error: "This post is currently being scheduled — try again in a moment." });
+      return;
+    }
+    if (deletingPosts.has(target)) {
+      res.status(409).json({ ok: false, error: "This post is already being deleted." });
+      return;
+    }
+
+    try {
+      deletingPosts.add(target);
+      // DB row goes first: if this fails we abort before touching the (much harder
+      // to recover) on-disk images, leaving the post fully intact either way.
+      await deleteContentPost(target);
+      await rm(target, { recursive: true, force: true });
+      res.json({ ok: true });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Delete failed.";
+      logger.error("Post delete failed", { outputDir: target, error: message });
+      res.status(500).json({ ok: false, error: message });
+    } finally {
+      deletingPosts.delete(target);
+    }
+  };
+
+  app.delete("/api/posts/:date/:folder", deleteOutput);
+  app.delete("/api/posts/:date/:runId/:folder", deleteOutput);
+
   const saveCaption = async (req: express.Request, res: express.Response) => {
     const { target, outputParts } = resolveEditorTarget(req);
     if (!target) { res.status(400).json({ ok: false, error: "Invalid output path." }); return; }
@@ -2155,6 +2310,7 @@ export function startDashboard(options: DashboardOptions = {}) {
         writeJson(contentPath, content),
         writeFile(path.join(target, "caption.txt"), savedCaption, "utf8")
       ]);
+      await updatePostCaption(target, savedCaption.trimEnd());
 
       res.json({
         ok: true,
@@ -2196,6 +2352,7 @@ export function startDashboard(options: DashboardOptions = {}) {
         writeJson(contentPath, updatedContent),
         writeFile(path.join(target, "caption.txt"), `${caption}\n`, "utf8")
       ]);
+      await updatePostCaption(target, caption);
 
       res.json({
         ok: true,
