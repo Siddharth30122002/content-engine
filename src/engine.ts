@@ -2,7 +2,7 @@ import path from "node:path";
 import type { EngineEvent, EngineRunResult, GeneratedTopic } from "./types/index.js";
 import { generateContent } from "./ai/generateContent.js";
 import { rankTopics } from "./ai/rankTopics.js";
-import { upsertGeneratedPost } from "./db/contentPosts.js";
+import { listRecentPostTitles, upsertGeneratedPost } from "./db/contentPosts.js";
 import { fetchTrendingFinanceTopics } from "./research/index.js";
 import { generateCarousel } from "./renderer/generateCarousel.js";
 import { config } from "./utils/config.js";
@@ -40,8 +40,15 @@ export async function runEngine(onProgress?: EngineProgressHandler): Promise<Eng
 
   onProgress?.(event("research", "Fetching Reddit, trends, and finance news"));
   const research = await fetchTrendingFinanceTopics();
-  onProgress?.(event("ranking", `Ranking ${research.length} research items with Groq`));
-  const rankedTopics = await rankTopics(research);
+
+  // Recently generated post titles (from Postgres) feed the ranker's
+  // freshness filter, so re-running the engine picks NEW topics instead of
+  // regenerating the same ones.
+  const recentPosts = await listRecentPostTitles();
+  logger.info("Loaded recent post history for freshness", { count: recentPosts.length });
+
+  onProgress?.(event("ranking", `Ranking ${research.length} research items with Groq (avoiding ${recentPosts.length} recent topics)`));
+  const rankedTopics = await rankTopics(research, recentPosts);
   logger.info("Topics ranked", { topics: rankedTopics.map((topic) => topic.topic) });
 
   const generated: GeneratedTopic[] = [];

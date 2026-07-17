@@ -117,6 +117,33 @@ export async function deleteContentPost(outputDir: string): Promise<void> {
   await prisma.contentPost.deleteMany({ where: { outputDir: key } });
 }
 
+/**
+ * Titles + angles of recently generated posts, newest first. Fed into topic
+ * ranking so each engine run avoids re-picking stories that were already
+ * covered — this is what makes regeneration produce FRESH topics instead of
+ * the same three every time. Returns [] on DB failure (freshness is a
+ * nice-to-have; a dead DB must never block a generation run).
+ */
+export async function listRecentPostTitles(
+  days = 14,
+  limit = 60
+): Promise<Array<{ title: string; angle: string | null }>> {
+  try {
+    const since = new Date(Date.now() - days * 86_400_000);
+    return await prisma.contentPost.findMany({
+      where: { createdAt: { gte: since } },
+      select: { title: true, angle: true },
+      orderBy: { createdAt: "desc" },
+      take: limit
+    });
+  } catch (error) {
+    logger.warn("Could not load recent post history for freshness ranking", {
+      error: error instanceof Error ? error.message : String(error)
+    });
+    return [];
+  }
+}
+
 export async function listDates(): Promise<string[]> {
   const rows = await prisma.contentPost.findMany({
     distinct: ["date"],
